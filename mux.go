@@ -135,11 +135,12 @@ func (s *server) answer(ses *session, msg []byte) ([]byte, error) {
 		s.noise.Printf("sign request for %s: no agent has it", fingerprint(blob))
 		return refuse, nil
 	}
-	desc := fmt.Sprintf("%q (%s) from %s %s", k.comment, fingerprint(blob), ses.cfg.upstreams[k.upstream].name, purpose(blob, data))
+	verb, what, note := purpose(blob, data)
+	desc := fmt.Sprintf("%q (%s) from %s %s %s%s", k.comment, fingerprint(blob), ses.cfg.upstreams[k.upstream].name, verb, what, note)
 	s.noise.Printf("sign request for %s", desc)
 	if name, needed := ses.cfg.needsTouch(blob); needed {
 		ctx, stop := ses.untilGone()
-		err := s.touch(ctx, blob, s.touchReason(name, purpose(blob, data)))
+		err := s.touch(ctx, blob, fmt.Sprintf("let 【%s】 use the SSH key 「%s」 %s 『%s』%s", s.who(), name, verb, what, note))
 		stop()
 		if err != nil {
 			s.noise.Printf("not signed: %s: %v", desc, err)
@@ -161,13 +162,12 @@ func (s *server) answer(ses *session, msg []byte) ([]byte, error) {
 	return reply, nil
 }
 
-// touchReason completes the sentence "osascript is trying to...".
-func (s *server) touchReason(key, purpose string) string {
-	who := s.name
+// who names the socket in a touch-id prompt.
+func (s *server) who() string {
 	if s.all {
-		who = "a program using the --all socket"
+		return "any program using --all"
 	}
-	return fmt.Sprintf("let %s use the SSH key %s %s", who, plain(key), purpose)
+	return s.name
 }
 
 func (s *server) allowlist() (*allowlist, error) {

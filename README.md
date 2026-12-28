@@ -188,9 +188,10 @@ connection carries on without it. It applies on every socket, whichever agent
 holds the key. Each signature needs its own approval, including when you log in
 somewhere yourself.
 
-- The prompt comes from `osascript`, and names the socket, the key file and the
-  purpose. For the `--all` socket it cannot say which program or
-  host is asking. The agent may still ask for its own approval afterwards.
+- The prompt comes from `osascript`, and looks like
+  `let 【workbox】 use the SSH key 「deploy.pub」 to log in as 『root』`. For the
+  `--all` socket it cannot say which program or host is asking.
+- The agent may still ask for its own approval afterwards.
 - You can use your password instead, so it works with the lid closed.
 - If you cancel, do not answer within a minute, or the prompt cannot be shown,
   nothing is signed. That socket then refuses the key for 5 seconds, and for

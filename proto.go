@@ -89,21 +89,22 @@ func parseSignRequest(msg []byte) (blob, data []byte, err error) {
 // purpose says what a signature over data would be good for. It is read from
 // the very bytes to be signed, so a host cannot misstate it, only make it
 // something we do not recognise. For that to hold, every byte must fit.
-func purpose(blob, data []byte) string {
+// The parts read as one sentence; the host may have chosen what.
+func purpose(blob, data []byte) (verb, what, note string) {
 	if user, key, ok := login(data); ok {
 		if !bytes.Equal(key, blob) {
 			// A certificate and its plain key can stand in for each other.
-			return "to log in as " + plain(user) + " with ANOTHER key or certificate than requested"
+			note = " with ANOTHER key or certificate than requested"
 		}
-		return "to log in as " + plain(user)
+		return "to log in as", plain(user), note
 	}
 	if ns, ok := signatureNamespace(data); ok {
 		if ns == "git" {
-			return "for git signing"
+			return "for", "git signing", ""
 		}
-		return "for " + plain(ns)
+		return "for", plain(ns), ""
 	}
-	return "for UNRECOGNISED data"
+	return "for", "UNRECOGNISED data", ""
 }
 
 // login parses an SSH login (RFC 4252 section 7, and OpenSSH's variant that adds
@@ -158,14 +159,15 @@ func signatureNamespace(data []byte) (string, bool) {
 }
 
 // plain quotes a name chosen by the client unless it is a simple word, so that
-// it cannot pass for our own wording.
+// it cannot pass for our own wording. Anything but ASCII is escaped, so that it
+// cannot close the brackets in a touch-id prompt either.
 func plain(s string) string {
 	if len(s) > 64 {
-		return strconv.Quote(strings.ToValidUTF8(s[:64], "?")) + "..."
+		return strconv.QuoteToASCII(strings.ToValidUTF8(s[:64], "?")) + "..."
 	}
 	for _, c := range s {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-_.@", c)) {
-			return strconv.Quote(s)
+			return strconv.QuoteToASCII(s)
 		}
 	}
 	if s == "" {

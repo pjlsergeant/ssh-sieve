@@ -779,6 +779,10 @@ func TestPurpose(t *testing.T) {
 		return string(append(b, str(append([]string{"alg", key}, extra...)...)...))
 	}
 	sig := func(ns string) string { return "SSHSIG" + string(str(ns, "", "sha512", "hash")) }
+	said := func(data string) string {
+		verb, what, note := purpose([]byte("K"), []byte(data))
+		return verb + " " + what + note
+	}
 	const bound = "publickey-hostbound-v00@openssh.com"
 	const unknown = "for UNRECOGNISED data"
 	for _, c := range []struct{ data, want string }{
@@ -786,6 +790,7 @@ func TestPurpose(t *testing.T) {
 		{login("root", bound, "K", "hostkey"), "to log in as root"},
 		{login("a b\n", "publickey", "K"), `to log in as "a b\n"`},
 		{login("", "publickey", "K"), `to log in as ""`},
+		{login("x』 no 『y", "publickey", "K"), `to log in as "x\u300f no \u300ey"`},
 		{sig("git"), "for git signing"},
 		{sig("git signing"), `for "git signing"`},
 		{sig("byre-credentials-unlock"), "for byre-credentials-unlock"},
@@ -800,14 +805,14 @@ func TestPurpose(t *testing.T) {
 		{"", unknown},
 		{"data", unknown},
 	} {
-		if got := purpose([]byte("K"), []byte(c.data)); got != c.want {
+		if got := said(c.data); got != c.want {
 			t.Errorf("%q: %s, want %s", c.data, got, c.want)
 		}
 		if c.want == unknown {
 			continue
 		}
 		for i := range c.data { // no cut-off version may be recognised
-			if got := purpose([]byte("K"), []byte(c.data[:i])); got != unknown {
+			if got := said(c.data[:i]); got != unknown {
 				t.Errorf("%q: %s", c.data[:i], got)
 			}
 		}
@@ -1201,7 +1206,7 @@ func TestTouchID(t *testing.T) {
 		e.wantSign(e.sock(s), "guarded", true)
 	}
 	a := e.asked()
-	if len(a) != 3 || a[0] != "let workbox use the SSH key guarded.pub for t" || !strings.Contains(a[1], "--all socket") {
+	if len(a) != 3 || a[0] != "let 【workbox】 use the SSH key 「guarded.pub」 for 『t』" || !strings.Contains(a[1], "【any program using --all】") {
 		t.Errorf("asked %q", a)
 	}
 	if out, err := e.try("status"); err != nil || strings.Count(out, "(touch-id)") != 1 {

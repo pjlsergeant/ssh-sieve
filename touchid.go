@@ -118,9 +118,7 @@ func untilGone(c net.Conn, r *bufio.Reader) (ctx context.Context, stop func()) {
 		defer close(done)
 		// Whatever the client sends meanwhile stays in r, for later.
 		for {
-			if _, err := r.Peek(r.Buffered() + 1); errors.Is(err, bufio.ErrBufferFull) {
-				return // too much to see past
-			} else if err != nil {
+			if _, err := r.Peek(r.Buffered() + 1); err != nil { // or it sent too much to see past
 				cancel()
 				return
 			}
