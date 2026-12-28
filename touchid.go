@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -18,8 +19,12 @@ import (
 var osascript = "/usr/bin/osascript"
 
 const (
-	touchTimeout = time.Minute      // an unanswered prompt goes away
-	touchPause   = 10 * time.Second // after a no, so that a host cannot nag
+	touchTimeout = time.Minute // an unanswered prompt goes away
+
+	// How long to wait before asking again after a prompt that did not end in
+	// a yes. It doubles each time, or a host could wear the user down.
+	minPause = 5 * time.Second
+	maxPause = 10 * time.Minute
 )
 
 // touchScript prints approved only if the user approved. Policy 2 is Touch ID
@@ -42,8 +47,13 @@ function run(argv) {
 
 var errGone = errors.New("the client left before touch-id was answered")
 
+type pause struct {
+	until  time.Time
+	length time.Duration
+}
+
 // touch asks the user to approve the use of a key. Only a nil error is a yes.
-// There is one prompt at a time, and it goes away when ctx ends.
+// There is one prompt at a time, over all sockets, and it goes away when ctx ends.
 func (s *server) touch(ctx context.Context, blob []byte, reason string) error {
 	select {
 	case s.asking <- struct{}{}:
@@ -53,9 +63,28 @@ func (s *server) touch(ctx context.Context, blob []byte, reason string) error {
 	if ctx.Err() != nil {
 		return errGone
 	}
-	key, _ := plainKey(blob)
-	if time.Since(s.refused[string(key)]) < touchPause {
-		return errors.New("a prompt for this key was refused moments ago")
+	b, _ := plainKey(blob)
+	key := string(b)
+	last := s.pauses[key]
+	if time.Now().Before(last.until) {
+		return fmt.Errorf("not asking about this key again until %s", last.until.Format(time.TimeOnly))
+	}
+	lock, err := openLock(filepath.Join(s.dir, "touch-id")) // no suffix: it is not a socket's
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	for {
+		if ok, err := tryLock(lock); err != nil {
+			return err
+		} else if ok {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return errGone
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	limited, cancel := context.WithTimeout(ctx, touchTimeout)
 	defer cancel()
@@ -65,13 +94,15 @@ func (s *server) touch(ctx context.Context, blob []byte, reason string) error {
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	answer := strings.TrimSpace(string(out))
+	if ctx.Err() == nil && err == nil && answer == "approved" {
+		delete(s.pauses, key)
+		return nil
+	}
+	length := min(max(2*last.length, minPause), maxPause)
+	s.pauses[key] = pause{time.Now().Add(length), length}
 	if ctx.Err() != nil {
 		return errGone
 	}
-	if err == nil && answer == "approved" {
-		return nil
-	}
-	s.refused[string(key)] = time.Now()
 	if limited.Err() != nil {
 		return errors.New("touch-id prompt timed out")
 	}

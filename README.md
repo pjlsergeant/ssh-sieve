@@ -193,7 +193,11 @@ somewhere yourself.
   host is asking. The agent may still ask for its own approval afterwards.
 - You can use your password instead, so it works with the lid closed.
 - If you cancel, do not answer within a minute, or the prompt cannot be shown,
-  nothing is signed. That socket then refuses the key for 10 seconds.
+  nothing is signed. That socket then refuses the key for 5 seconds, and for
+  twice as long each time it happens again, up to 10 minutes. The same goes for a
+  host that gives up while the prompt is showing. Approving the key, or
+  `ssh-sieve stop NAME`, resets this.
+- Only one prompt shows at a time. Other requests wait their turn.
 - A certificate and its plain key count as the same key.
 - If a named file cannot be read, ssh-sieve signs nothing. But `ensure --all` then
   fails too, so your own `ssh` falls back to `SSH_AUTH_SOCK`: if that is the

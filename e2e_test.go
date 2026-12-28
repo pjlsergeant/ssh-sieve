@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -1253,8 +1254,61 @@ func TestTouchIDPromptIsWithdrawn(t *testing.T) {
 	b, _ := os.ReadFile(e.path("pid"))
 	c.Close()
 	e.wait("the prompt to go", func() bool { return exec.Command("kill", "-0", strings.TrimSpace(string(b))).Run() != nil })
-	e.fakeTouch("echo approved") // leaving was not a no
-	e.wantSign(e.sock("h"), "a", true)
+	e.fakeTouch("echo approved")
+	if r := e.raw(e.sock("h"), signRequest(e.blob("a"))); r[0] != msgFailure || len(e.asked()) != 1 {
+		t.Errorf("a host that left could ask again at once: reply %d, asked %q", r[0], e.asked())
+	}
+}
+
+func TestTouchIDPausesGrow(t *testing.T) {
+	defer func(s string) { osascript = s }(osascript)
+	s := &server{dir: t.TempDir(), asking: make(chan struct{}, 1), pauses: map[string]pause{}}
+	blob := appendString(nil, []byte("ssh-ed25519"))
+	osascript = "false"
+	for _, want := range []time.Duration{5, 10, 20, 40, 80, 160, 320, 600, 600} {
+		if s.touch(context.Background(), blob, "") == nil {
+			t.Fatal("approved")
+		}
+		p := s.pauses[string(blob)]
+		if p.length != want*time.Second || time.Until(p.until) < p.length-5*time.Second {
+			t.Errorf("paused for %v, want %ds", p.length, want)
+		}
+		s.pauses[string(blob)] = pause{time.Now(), p.length} // it is over
+	}
+	osascript = filepath.Join(t.TempDir(), "yes")
+	os.WriteFile(osascript, []byte("#!/bin/sh\necho approved\n"), 0o700)
+	if err := s.touch(context.Background(), blob, ""); err != nil || len(s.pauses) != 0 {
+		t.Errorf("after a yes: %v, %v", err, s.pauses)
+	}
+}
+
+func TestTouchIDShowsOnePromptAtATime(t *testing.T) {
+	e := newEnv(t)
+	e.key("a")
+	up := e.path("up")
+	e.fakeTouch("mkdir " + up + " || exit 1; sleep 0.3; rmdir " + up + "; echo approved")
+	e.config("touch-id "+e.path("a.pub"), e.agent("x", "a"))
+	var wg sync.WaitGroup
+	for _, h := range []string{"h1", "h2", "h3"} {
+		e.mux("ensure", h, e.path("a.pub"))
+	}
+	for _, h := range []string{"h1", "h2", "h3"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := net.Dial("unix", e.sock(h))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer c.Close()
+			if r, err := exchange(c, signRequest(e.blob("a"))); err != nil || r[0] != msgSignResponse {
+				t.Errorf("%s: %v, %v", h, r, err)
+			}
+		}()
+	}
+	wg.Wait()
+	e.mux("stop", "--every") // the shared lock must not look like a socket
 }
 
 // A request sent while the prompt is up must not be lost.

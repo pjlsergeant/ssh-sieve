@@ -422,7 +422,7 @@ func serveFiles(name string, f files, l *log.Logger) error {
 	signal.Notify(stopping, syscall.SIGTERM, syscall.SIGINT)
 	go func() { <-stopping; ln.Close() }() // Close also removes the socket
 	l.Printf("listening on %s, build %s", f.sock, build)
-	s := &server{name: name, asking: make(chan struct{}, 1), refused: map[string]time.Time{}, build: build, dir: f.dir, keysPath: f.keys, all: name == allName, log: l, noise: &limitedLog{to: l}}
+	s := &server{name: name, asking: make(chan struct{}, 1), pauses: map[string]pause{}, build: build, dir: f.dir, keysPath: f.keys, all: name == allName, log: l, noise: &limitedLog{to: l}}
 	return s.serve(ln)
 }
 

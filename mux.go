@@ -32,8 +32,8 @@ type server struct {
 	noise    *limitedLog // everything a client can cause without one
 	build    string      // which ssh-sieve program this is; see buildID
 
-	asking  chan struct{}        // holds one item while a touch-id prompt is up
-	refused map[string]time.Time // last no for each key; for the holder of asking
+	asking chan struct{}    // holds one item while a touch-id prompt is up
+	pauses map[string]pause // by plain key; for the holder of asking
 }
 
 func (s *server) serve(l net.Listener) error {
