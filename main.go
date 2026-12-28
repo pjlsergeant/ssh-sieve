@@ -305,7 +305,7 @@ func startServer(cmd *exec.Cmd, f files, timeout time.Duration) error {
 }
 
 // clearOldServer tidies up after a server that crashed: its pid, which may by
-// now belong to another process, and its socket.
+// now belong to another process, and its socket. It stops one that is stuck.
 func clearOldServer(f files) error {
 	lock, err := openLock(f.lock)
 	if err != nil {
@@ -317,7 +317,11 @@ func clearOldServer(f files) error {
 		return err
 	}
 	if !free {
-		return fmt.Errorf("%s is not answering; stop it with ssh-sieve stop, and see %s", f.sock, f.log)
+		// Running, but not answering. A host can cause that by using up all the
+		// connections, and must not be able to keep its key list that way.
+		if err := terminate(lock); err != nil {
+			return fmt.Errorf("%s is not answering: %w", f.sock, err)
+		}
 	}
 	return resetServer(lock, f)
 }

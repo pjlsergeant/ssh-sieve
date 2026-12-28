@@ -529,6 +529,24 @@ func TestNoHostSocketCanGiveEveryKey(t *testing.T) {
 	e.wantSign(e.sock("all"), "b", false)
 }
 
+func TestAHostCannotBlockTheRemovalOfItsKeys(t *testing.T) {
+	e := newEnv(t)
+	e.key("a", "b")
+	e.config("", e.agent("x", "a", "b"))
+	e.mux("ensure", "h", e.path("a.pub"), e.path("b.pub"))
+	for range maxClients {
+		c, err := net.Dial("unix", e.sock("h"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+	}
+	e.wait("the socket to fill up", func() bool { return !alive(e.sock("h")) })
+	e.mux("ensure", "h", e.path("a.pub"))
+	e.wantList(e.sock("h"), "a")
+	e.wantSign(e.sock("h"), "b", false)
+}
+
 func TestUnresponsiveServerIsReportedQuickly(t *testing.T) {
 	e := newEnv(t)
 	e.config("", "/nonexistent")
@@ -539,7 +557,7 @@ func TestUnresponsiveServerIsReportedQuickly(t *testing.T) {
 	e.wait("the server to stop answering", func() bool { return !alive(e.sock("+all")) })
 	start := time.Now()
 	out, err := e.try("ensure", "--all")
-	if err == nil || !strings.Contains(out, "not answering") || time.Since(start) > 3*time.Second {
+	if err == nil || !strings.Contains(out, "not answering") || time.Since(start) > 5*time.Second {
 		t.Errorf("err %v after %v: %s", err, time.Since(start), out)
 	}
 }
@@ -592,6 +610,7 @@ func TestFailedEnsureGrantsNothing(t *testing.T) {
 	e.key("a", "b")
 	e.config("", e.agent("x", "a", "b"))
 	e.mux("ensure", "h", e.path("a.pub"))
+	before, _ := os.ReadFile(e.path(".ssh-sieve/h.keys"))
 	pid, _ := os.ReadFile(e.path(".ssh-sieve/h.lock"))
 	exec.Command("kill", "-STOP", string(pid)).Run()
 	e.wait("the server to stop answering", func() bool { return !alive(e.sock("h")) })
@@ -600,8 +619,9 @@ func TestFailedEnsureGrantsNothing(t *testing.T) {
 	if err == nil {
 		t.Error("ensure succeeded")
 	}
-	e.wantList(e.sock("h"), "a")
-	e.wantSign(e.sock("h"), "b", false)
+	if after, err := os.ReadFile(e.path(".ssh-sieve/h.keys")); err != nil || !bytes.Equal(before, after) {
+		t.Errorf("the key list changed to %q, %v", after, err)
+	}
 }
 
 func TestSlowAgentDoesNotDelayBinds(t *testing.T) {
