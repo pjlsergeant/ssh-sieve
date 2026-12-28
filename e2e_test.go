@@ -27,7 +27,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	muxPath = filepath.Join(dir, "ssh-sieve")
-	if out, err := exec.Command("go", "build", "-o", muxPath, ".").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-ldflags", "-X main.osascript=fake-osascript", "-o", muxPath, ".").CombinedOutput(); err != nil {
 		panic(string(out))
 	}
 	code := m.Run()
@@ -813,12 +813,19 @@ func TestREADMEConfigLoads(t *testing.T) {
 			conf += block
 		}
 	}
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	defer func(s string) { osascript = s }(osascript)
+	osascript = "true"
+	os.Mkdir(filepath.Join(home, ".ssh"), 0o700)
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", filepath.Join(home, ".ssh/deploy")).CombinedOutput(); err != nil {
+		t.Fatal(string(out))
+	}
 	p, _ := configPath()
 	os.MkdirAll(filepath.Dir(p), 0o700)
 	os.WriteFile(p, []byte(conf), 0o600)
 	c, err := loadConfig()
-	if err != nil || len(c.upstreams) != 2 || c.timeout != 3*time.Second {
+	if err != nil || len(c.upstreams) != 2 || c.timeout != 3*time.Second || len(c.touch) != 1 {
 		t.Errorf("%+v, %v from:\n%s", c, err, conf)
 	}
 }
@@ -870,7 +877,7 @@ func TestBadSetupIsAnError(t *testing.T) {
 	fails("no config file", "ensure", "h", pub)
 	for conf, why := range map[string]string{
 		"allowed_processes git": "unknown setting", "upstream x": "expected", "upstream x rel/path": "must start",
-		"upstream x /a\nupstream x /b": "twice", "timeout soon\nupstream x /a": "duration",
+		"upstream x /a\nupstream x /b": "twice", "timeout soon\nupstream x /a": "duration", "touch-id " + pub + "\nupstream x /a": "only works on macOS",
 		"notify no\nupstream x /a": "unknown setting", "# empty": "no upstream", "upstream x ${HOME}/a": "or be exactly", "upstream x ${SSH_AUTH_SOCK": "or be exactly", "upstream x ${SSH_AUTH_SOCK}/a": "or be exactly", "upstream x $SSH_AUTH_SOCK": "or be exactly", "upstream x /a # note": "own line",
 		"timeout 1s\ntimeout 2s\nupstream x /a": "twice",
 	} {
@@ -1361,5 +1368,164 @@ Host *
 	}
 	if got := hop("work"); !strings.Contains(got, "Permission denied") {
 		t.Errorf("restricted key worked beyond its host: %q", got)
+	}
+}
+
+// fakeTouch stands in for osascript. It notes each prompt's text in the file
+// asked, and its pid in pid, then runs script.
+func (e *env) fakeTouch(script string) {
+	e.write("bin/fake-osascript", "#!/bin/sh\nfor reason; do :; done\necho $$ >"+e.path("pid")+"\necho \"$reason\" >>"+e.path("asked")+"\n"+script+"\n")
+	os.Chmod(e.path("bin/fake-osascript"), 0o700)
+}
+
+func (e *env) asked() []string {
+	b, _ := os.ReadFile(e.path("asked"))
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+}
+
+func TestTouchID(t *testing.T) {
+	e := newEnv(t)
+	e.key("free", "guarded")
+	e.fakeTouch("echo approved")
+	e.config("touch-id "+e.path("guarded.pub"), e.agent("x", "free", "guarded"))
+	e.mux("ensure", "--all")
+	e.mux("ensure", "workbox", e.path("free.pub"), e.path("guarded.pub"))
+	for _, s := range []string{"workbox", "+all"} {
+		e.wantList(e.sock(s), "free guarded")
+		e.wantSign(e.sock(s), "free", true)
+	}
+	if a := e.asked(); a[0] != "" {
+		t.Fatalf("asked without need: %q", a)
+	}
+	for _, s := range []string{"workbox", "+all", "workbox"} { // every time
+		e.wantSign(e.sock(s), "guarded", true)
+	}
+	a := e.asked()
+	if len(a) != 3 || a[0] != "let workbox use the SSH key guarded.pub for t" || !strings.Contains(a[1], "--all socket") {
+		t.Errorf("asked %q", a)
+	}
+	if out, err := e.try("status"); err != nil || strings.Count(out, "(touch-id)") != 1 {
+		t.Errorf("status: %v\n%s", err, out)
+	}
+}
+
+func TestTouchIDOnlySignsAfterAYes(t *testing.T) {
+	for name, script := range map[string]string{
+		"refused": "echo 'refused: approved'", "silent": "", "failed": "echo approved; exit 1", "killed": "echo approved; kill -9 $$",
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.key("a")
+			e.fakeTouch(script)
+			var signed atomic.Int32
+			e.config("touch-id "+e.path("a.pub"), e.fakeAgent("x", func(m []byte) []byte {
+				if m[0] == msgListRequest {
+					return listAnswer([]identity{{e.blob("a"), "a"}})
+				}
+				signed.Add(1)
+				return appendString([]byte{msgSignResponse}, []byte("sig"))
+			}))
+			e.mux("ensure", "h", e.path("a.pub"))
+			for range 2 { // the second is refused without asking
+				if r := e.raw(e.sock("h"), signRequest(e.blob("a"))); r[0] != msgFailure {
+					t.Errorf("got reply %d", r[0])
+				}
+			}
+			if signed.Load() != 0 || len(e.asked()) != 1 {
+				t.Errorf("agent asked %d times, user asked %q", signed.Load(), e.asked())
+			}
+		})
+	}
+}
+
+func TestTouchIDPromptIsWithdrawn(t *testing.T) {
+	for _, how := range []string{"client leaves", "server stops"} {
+		t.Run(how, func(t *testing.T) {
+			e := newEnv(t)
+			e.key("a")
+			e.fakeTouch("exec sleep 30")
+			e.config("touch-id "+e.path("a.pub"), e.agent("x", "a"))
+			e.mux("ensure", "h", e.path("a.pub"))
+			c, err := net.Dial("unix", e.sock("h"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			writeMessage(c, signRequest(e.blob("a")))
+			c.Write([]byte{0}) // the start of a next request must not hide that it left
+			e.wait("the prompt", func() bool { return e.asked()[0] != "" })
+			b, _ := os.ReadFile(e.path("pid"))
+			pid := strings.TrimSpace(string(b))
+			if how == "client leaves" {
+				c.Close()
+			} else {
+				e.mux("stop", "h")
+			}
+			e.wait("the prompt to go", func() bool { return exec.Command("kill", "-0", pid).Run() != nil })
+			if how == "client leaves" { // which is not a no
+				e.fakeTouch("echo approved")
+				e.wantSign(e.sock("h"), "a", true)
+			}
+		})
+	}
+}
+
+// A request sent while the prompt is up must not be lost.
+func TestTouchIDKeepsPipelinedRequests(t *testing.T) {
+	e := newEnv(t)
+	e.key("a")
+	e.fakeTouch("sleep 0.3; echo approved")
+	e.config("touch-id "+e.path("a.pub"), e.agent("x", "a"))
+	e.mux("ensure", "h", e.path("a.pub"))
+	c, err := net.Dial("unix", e.sock("h"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	writeMessage(c, signRequest(e.blob("a")))
+	writeMessage(c, []byte{msgListRequest})
+	writeMessage(c, signRequest(e.blob("a")))
+	for _, want := range []byte{msgSignResponse, msgListAnswer, msgSignResponse} {
+		if r, err := readMessage(c); err != nil || r[0] != want {
+			t.Fatalf("got %v, %v, want type %d", r, err, want)
+		}
+	}
+}
+
+func TestTouchIDCoversCertificates(t *testing.T) {
+	e := newEnv(t)
+	e.key("ca")
+	for _, typ := range []string{"ed25519", "rsa", "ecdsa"} {
+		if out, err := exec.Command("ssh-keygen", "-q", "-t", typ, "-N", "", "-f", e.path(typ)).CombinedOutput(); err != nil {
+			t.Fatal(string(out))
+		}
+		if out, err := exec.Command("ssh-keygen", "-q", "-s", e.path("ca"), "-I", "me", e.path(typ+".pub")).CombinedOutput(); err != nil {
+			t.Fatal(string(out))
+		}
+		if k, ok := plainKey(e.blob(typ + "-cert")); !ok || !bytes.Equal(k, e.blob(typ)) {
+			t.Errorf("%s: wrong plain key", typ)
+		}
+	}
+	for typ, fields := range map[string]int{"sk-ssh-ed25519": 2, "sk-ecdsa-sha2-nistp256": 3} {
+		plain := appendString(nil, []byte(typ+"@openssh.com"))
+		cert := appendString(appendString(nil, []byte(typ+"-cert-v01@openssh.com")), []byte("nonce"))
+		for i := range fields {
+			plain, cert = appendString(plain, []byte{byte(i)}), appendString(cert, []byte{byte(i)})
+		}
+		if k, ok := plainKey(append(cert, "rest"...)); !ok || !bytes.Equal(k, plain) {
+			t.Errorf("%s: wrong plain key", typ)
+		}
+	}
+	c := &config{touch: map[string]string{string(e.blob("ed25519")): "x"}}
+	if _, needed := c.needsTouch(appendString(nil, []byte("new-cert-v01@openssh.com"))); !needed {
+		t.Error("a certificate of an unknown kind needs no touch")
+	}
+
+	e.fakeTouch("echo approved")
+	e.config("touch-id "+e.path("ed25519.pub"), e.agent("x", "ed25519"))
+	e.mux("ensure", "h", e.path("ed25519-cert.pub"))
+	if r := e.raw(e.sock("h"), signRequest(e.blob("ed25519-cert"))); r[0] != msgSignResponse || len(e.asked()) != 1 || e.asked()[0] == "" {
+		t.Errorf("reply %d, asked %q", r[0], e.asked())
 	}
 }

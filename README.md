@@ -13,6 +13,7 @@ ssh-sieve sits in front of your agents and gives you:
 - **One socket for everything.** Local programs see the keys from all your
   agents, and each request goes to the agent that has the key.
 - **One socket per host.** `workbox` sees only the keys you list for `workbox`.
+- **Touch ID for the keys you choose**, on macOS, whichever agent holds them.
 - **A record of every signature.** Each host has its own log, which says which key
   was used and what for, such as `to log in as root`.
 
@@ -175,6 +176,32 @@ Each `upstream NAME PATH` line adds an agent. Paths may contain spaces, and must
 start with `/` or `~/`. An ssh-sieve socket cannot be an upstream. Changes apply
 to new connections.
 
+### Asking for Touch ID (macOS)
+
+To approve every use of a key yourself, name its public key in the config:
+
+```
+touch-id ~/.ssh/deploy.pub
+```
+
+Add a line for each key, then run `ssh-sieve stop --every`, so that no open
+connection carries on without it. It applies on every socket, whichever agent
+holds the key. Each signature needs its own approval, including when you log in
+somewhere yourself.
+
+- The prompt comes from `osascript`, and names the socket, the key file and the
+  purpose. For the `--all` socket it cannot say which program or
+  host is asking. The agent may still ask for its own approval afterwards.
+- You can use your password instead, so it works with the lid closed.
+- If you cancel, do not answer within a minute, or the prompt cannot be shown,
+  nothing is signed. That socket then refuses the key for 10 seconds.
+- A certificate and its plain key count as the same key.
+- If a named file cannot be read, ssh-sieve signs nothing. But `ensure --all` then
+  fails too, so your own `ssh` falls back to `SSH_AUTH_SOCK`: if that is the
+  original agent, it does not ask.
+
+### Agents whose path changes
+
 For an agent whose path changes, such as the one built in to macOS, use
 `${SSH_AUTH_SOCK}` as the path. ssh-sieve remembers the last agent it pointed to in
 a local terminal, and ignores itself and forwarded agents.
@@ -214,7 +241,8 @@ says about it:
   list both. But listing one does not keep a hostile host from using the other.
 - **Restrictions set with `ssh-add -h` keep working** if every agent that holds
   the key has them. An unrestricted copy in another agent can still be used.
-- **It does not protect keys from other programs running as you.**
+- **It does not protect keys from other programs running as you.** That includes
+  `touch-id`: such a program can ask the original agent directly.
 
 ## Troubleshooting
 

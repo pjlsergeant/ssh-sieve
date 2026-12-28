@@ -1,7 +1,8 @@
 package main
 
 import (
-	"bytes"
+	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -28,13 +29,18 @@ var bodyTimeout = 10 * time.Second
 
 // server answers one socket.
 type server struct {
-	all      bool   // every key, no allowlist
-	dir      string // runtime directory; upstreams may not live here
+	ctx      context.Context // ends when the server stops
+	name     string          // for touch-id prompts
+	all      bool            // every key, no allowlist
+	dir      string          // runtime directory; upstreams may not live here
 	keysPath string
 	log      *log.Logger  // signatures made; never limited
 	noise    *limitedLog  // everything a client can cause without one
 	build    string       // which ssh-sieve program this is; see buildID
 	signing  atomic.Int32 // sign requests not yet answered
+
+	asking  chan struct{}        // holds one item while a touch-id prompt is up
+	refused map[string]time.Time // last no for each key; for the holder of asking
 
 	mu   sync.Mutex
 	idle map[net.Conn]time.Time // clients between requests, and since when
@@ -119,11 +125,12 @@ func (s *server) handle(c net.Conn) error {
 		return err
 	}
 	ses := newSession(cfg, s.dir, s.noise)
+	r := bufio.NewReader(c)
+	ses.untilGone = func() (context.Context, func()) { return s.untilGone(c, r) }
 	for {
 		c.SetDeadline(time.Time{})
-		var first [1]byte // a client may stay idle, but not stop mid-message
 		s.setIdle(c, true)
-		_, err := io.ReadFull(c, first[:])
+		_, err := r.Peek(1) // a client may stay idle, but not stop mid-message
 		s.setIdle(c, false)
 		if errors.Is(err, io.EOF) {
 			return nil
@@ -131,7 +138,7 @@ func (s *server) handle(c net.Conn) error {
 			return err
 		}
 		c.SetDeadline(time.Now().Add(bodyTimeout))
-		msg, err := readMessage(io.MultiReader(bytes.NewReader(first[:]), c))
+		msg, err := readMessage(r)
 		if err != nil {
 			return err
 		}
@@ -215,6 +222,19 @@ func (s *server) answer(ses *session, msg []byte) ([]byte, error) {
 	}
 	desc := fmt.Sprintf("%q (%s) from %s %s", k.comment, fingerprint(blob), ses.cfg.upstreams[k.upstream].name, purpose(blob, data))
 	s.noise.Printf("sign request for %s", desc)
+	if name, needed := ses.cfg.needsTouch(blob); needed {
+		ctx, stop := ses.untilGone()
+		err := s.touch(ctx, blob, s.touchReason(name, purpose(blob, data)))
+		stop()
+		if err == nil {
+			err = s.check(blob) // the list may have changed meanwhile
+		}
+		if err != nil {
+			s.noise.Printf("not signed: %s: %v", desc, err)
+			return refuse, nil
+		}
+		desc += ", approved with touch-id"
+	}
 	// Only the agent we chose is asked. Falling through to another holder of
 	// the same key would let it sign after the user said no to the first.
 	reply, err := ses.roundtrip(k.upstream, msg, signTimeout)
@@ -231,6 +251,15 @@ func (s *server) answer(ses *session, msg []byte) ([]byte, error) {
 	}
 	s.log.Printf("signed with %s", desc)
 	return reply, nil
+}
+
+// touchReason completes the sentence "osascript is trying to...".
+func (s *server) touchReason(key, purpose string) string {
+	who := s.name
+	if s.all {
+		who = "a program using the --all socket"
+	}
+	return fmt.Sprintf("let %s use the SSH key %s %s", who, plain(key), purpose)
 }
 
 func (s *server) allowlist() (*allowlist, error) {
@@ -262,6 +291,8 @@ type session struct {
 	noise  logger
 	binds  [][]byte
 	routes map[string]route
+
+	untilGone func() (context.Context, func()) // see server.untilGone
 }
 
 func newSession(cfg *config, dir string, l logger) *session {

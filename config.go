@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -63,7 +64,8 @@ func (u upstream) socket(dir string) (string, error) {
 
 type config struct {
 	upstreams []upstream
-	timeout   time.Duration // listing keys and connecting; signing waits for a human
+	timeout   time.Duration     // listing keys and connecting; signing waits for a human
+	touch     map[string]string // plain keys that need a touch-id prompt, and their file names
 }
 
 const exampleConfig = `  upstream default ~/.ssh/agent.sock
@@ -87,7 +89,7 @@ func loadConfig() (*config, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	c := &config{timeout: 3 * time.Second}
+	c := &config{timeout: 3 * time.Second, touch: map[string]string{}}
 	seen := map[string]bool{}
 	for i, line := range strings.Split(string(data), "\n") {
 		f := strings.Fields(line)
@@ -95,7 +97,7 @@ func loadConfig() (*config, error) {
 			continue
 		}
 		bad := func(why string) error { return fmt.Errorf("%s:%d: %s", path, i+1, why) }
-		if f[0] != "upstream" {
+		if f[0] != "upstream" && f[0] != "touch-id" {
 			if len(f) != 2 {
 				return nil, bad("expected: SETTING VALUE")
 			}
@@ -124,6 +126,14 @@ func loadConfig() (*config, error) {
 				}
 			}
 			c.upstreams = append(c.upstreams, upstream{f[1], p})
+		case "touch-id":
+			p := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "touch-id"))
+			if p == "" {
+				return nil, bad("expected: touch-id KEY.pub")
+			}
+			if err := c.addTouch(p); err != nil {
+				return nil, bad(err.Error())
+			}
 		case "timeout":
 			if c.timeout, err = time.ParseDuration(f[1]); err != nil || c.timeout <= 0 {
 				return nil, bad("timeout must be a duration such as 3s")
@@ -136,6 +146,32 @@ func loadConfig() (*config, error) {
 		return nil, fmt.Errorf("%s has no upstream lines, for example:\n%s", path, exampleConfig)
 	}
 	return c, nil
+}
+
+func (c *config) addTouch(path string) error {
+	if _, err := exec.LookPath(osascript); err != nil {
+		return fmt.Errorf("touch-id only works on macOS: %w", err)
+	}
+	path, err := expandHome(path)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	keys, err := parsePublicKeys(path, data)
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		key, ok := plainKey(k.blob)
+		if !ok {
+			return fmt.Errorf("%s: cannot read this kind of certificate; name the plain key instead", path)
+		}
+		c.touch[string(key)] = filepath.Base(path)
+	}
+	return nil
 }
 
 func expandHome(p string) (string, error) {

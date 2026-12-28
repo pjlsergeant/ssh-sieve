@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -454,7 +455,15 @@ func serveFiles(name string, f files, l *log.Logger) error {
 		os.Exit(1)
 	}()
 	l.Printf("listening on %s, build %s", f.sock, build)
-	return (&server{build: build, dir: f.dir, keysPath: f.keys, all: name == allName, log: l, noise: &limitedLog{to: l}}).serve(ln)
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &server{ctx: ctx, name: name, asking: make(chan struct{}, 1), refused: map[string]time.Time{}, build: build, dir: f.dir, keysPath: f.keys, all: name == allName, log: l, noise: &limitedLog{to: l}}
+	err = s.serve(ln)
+	cancel()
+	select { // take any prompt down before leaving
+	case s.asking <- struct{}{}:
+	case <-time.After(time.Second):
+	}
+	return err
 }
 
 // ownsPath reports whether the file is still the one at its path.
@@ -621,7 +630,11 @@ func status() error {
 		}
 		fmt.Printf("  %s: %d keys\n", u.name, len(ids[i]))
 		for _, id := range ids[i] {
-			fmt.Printf("    %s %q\n", fingerprint(id.blob), id.comment)
+			note := ""
+			if _, ok := cfg.needsTouch(id.blob); ok {
+				note = " (touch-id)"
+			}
+			fmt.Printf("    %s %q%s\n", fingerprint(id.blob), id.comment, note)
 			comments[string(id.blob)] = id.comment
 		}
 	}
