@@ -243,8 +243,8 @@ program against OpenSSH's own `ssh-agent`, `ssh` and `sshd`:
 go vet ./... && go test -race ./...
 ```
 
-They have been run on Linux with OpenSSH 10.0 and 10.7. On macOS, ssh-sieve has been used
-with 1Password and Secretive, but the tests have not been run there.
+They pass on Linux with OpenSSH 10.0 and 10.7, and on macOS 15 with 10.6. CI only
+runs them on Linux, so run them on a Mac before a release.
 
 ## License
 
