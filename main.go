@@ -4,7 +4,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -17,7 +16,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -125,36 +123,32 @@ func runtimeDir() (string, error) {
 
 // alive reports whether an ssh-sieve server answers on the socket.
 func alive(sock string) bool {
-	_, _, ok := ping(sock)
+	_, ok := ping(sock)
 	return ok
 }
 
-// ping asks the server on the socket which build it is, and whether a sign
-// request is waiting. The first version sent neither, so its build is "".
-func ping(sock string) (build string, busy, ok bool) {
+// ping asks the server on the socket which build it is.
+func ping(sock string) (build string, ok bool) {
 	c, err := net.DialTimeout("unix", sock, time.Second)
 	if err != nil {
-		return "", false, false
+		return "", false
 	}
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(time.Second))
 	reply, err := exchange(c, appendString([]byte{msgExtension}, []byte(extPing)))
 	if err != nil || reply[0] != msgSuccess {
-		return "", false, false
+		return "", false
 	}
-	b, rest, err := takeString(reply[1:])
-	return string(b), err == nil && bytes.Equal(rest, []byte{1}), true
+	b, _, _ := takeString(reply[1:]) // empty from the first version, which did not say
+	return string(b), true
 }
 
 // buildID identifies this program by its contents, so that any rebuild that
 // changes something counts as another version, without anyone numbering them.
 func buildID() (string, error) {
-	path := "/proc/self/exe" // still right if the file has been replaced
-	if runtime.GOOS != "linux" {
-		var err error
-		if path, err = os.Executable(); err != nil {
-			return "", err
-		}
+	path, err := os.Executable()
+	if err != nil {
+		return "", err
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -175,16 +169,7 @@ func version() error {
 	}
 	fmt.Printf("ssh-sieve build %s", id)
 	if bi, ok := debug.ReadBuildInfo(); ok {
-		if v := bi.Main.Version; v != "" && v != "(devel)" {
-			fmt.Printf(", version %s", v) // the git tag, for a release
-		}
-		for _, s := range bi.Settings {
-			if s.Key == "vcs.revision" {
-				fmt.Printf(", revision %s", s.Value)
-			} else if s.Key == "vcs.modified" && s.Value == "true" {
-				fmt.Print(" with changes")
-			}
-		}
+		fmt.Printf(", version %s", bi.Main.Version) // the git tag, or the commit
 	}
 	fmt.Println()
 	return nil
@@ -272,15 +257,12 @@ func ensure(name string, keyFiles []string) error {
 	if err != nil {
 		return err
 	}
-	build, busy, running := ping(f.sock)
+	build, running := ping(f.sock)
 	if running && build != mine {
-		if busy {
-			fmt.Fprintf(os.Stderr, "ssh-sieve: %s is still the old version, because a request is waiting for approval\n", name)
-		} else if err := stopServer(f); err != nil {
+		if err := stopServer(f); err != nil {
 			return err
-		} else {
-			running = false
 		}
+		running = false
 	}
 	if !running {
 		if err := clearOldServer(f); err != nil {
@@ -323,8 +305,7 @@ func startServer(cmd *exec.Cmd, f files, timeout time.Duration) error {
 }
 
 // clearOldServer tidies up after a server that crashed: its pid, which may by
-// now belong to another process, and its socket. A running one is left alone,
-// unless its socket file has been deleted and nobody can reach it.
+// now belong to another process, and its socket.
 func clearOldServer(f files) error {
 	lock, err := openLock(f.lock)
 	if err != nil {
@@ -336,12 +317,7 @@ func clearOldServer(f files) error {
 		return err
 	}
 	if !free {
-		if _, err := os.Lstat(f.sock); !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("%s is not answering; stop it with ssh-sieve stop, and see %s", f.sock, f.log)
-		}
-		if err := terminate(lock); err != nil {
-			return err
-		}
+		return fmt.Errorf("%s is not answering; stop it with ssh-sieve stop, and see %s", f.sock, f.log)
 	}
 	return resetServer(lock, f)
 }
@@ -362,10 +338,6 @@ func terminate(lock *os.File) error {
 		return err
 	}
 	ok, err := waitLock(lock, 2*time.Second)
-	if err == nil && !ok { // frozen; it still holds the lock, so the pid is still its own
-		syscall.Kill(pid, syscall.SIGKILL)
-		ok, err = waitLock(lock, time.Second)
-	}
 	if err == nil && !ok {
 		err = fmt.Errorf("process %d did not stop", pid)
 	}
@@ -445,35 +417,9 @@ func serveFiles(name string, f files, l *log.Logger) error {
 	stopping := make(chan os.Signal, 1)
 	signal.Notify(stopping, syscall.SIGTERM, syscall.SIGINT)
 	go func() { <-stopping; ln.Close() }() // Close also removes the socket
-	go func() {
-		// Without its lock file, stop cannot find this server. Exit at once,
-		// leaving the socket path alone: another server may own it by now.
-		for ownsPath(lock) {
-			time.Sleep(time.Second)
-		}
-		l.Printf("stopped: %s was deleted", f.lock)
-		os.Exit(1)
-	}()
 	l.Printf("listening on %s, build %s", f.sock, build)
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &server{ctx: ctx, name: name, asking: make(chan struct{}, 1), refused: map[string]time.Time{}, build: build, dir: f.dir, keysPath: f.keys, all: name == allName, log: l, noise: &limitedLog{to: l}}
-	err = s.serve(ln)
-	cancel()
-	select { // take any prompt down before leaving
-	case s.asking <- struct{}{}:
-	case <-time.After(time.Second):
-	}
-	return err
-}
-
-// ownsPath reports whether the file is still the one at its path.
-func ownsPath(f *os.File) bool {
-	at, err := os.Stat(f.Name())
-	if err != nil {
-		return !errors.Is(err, os.ErrNotExist)
-	}
-	st, err := f.Stat()
-	return err != nil || os.SameFile(at, st)
+	s := &server{name: name, asking: make(chan struct{}, 1), refused: map[string]time.Time{}, build: build, dir: f.dir, keysPath: f.keys, all: name == allName, log: l, noise: &limitedLog{to: l}}
+	return s.serve(ln)
 }
 
 type logger interface{ Printf(string, ...any) }
@@ -536,8 +482,6 @@ func stop(name string) error {
 	if _, noSock := os.Lstat(f.sock); noLock != nil && noSock != nil {
 		return fmt.Errorf("no socket called %s", name)
 	}
-	// If only the lock was deleted, the server cannot be found, but it exits by
-	// itself within about a second.
 	control, err := takeControl(f)
 	if err != nil {
 		return err
@@ -644,7 +588,7 @@ func status() error {
 		return err
 	}
 	stateOf := func(name string) string {
-		build, _, ok := ping(filepath.Join(dir, name+".sock"))
+		build, ok := ping(filepath.Join(dir, name+".sock"))
 		switch {
 		case !ok:
 			return "stopped"

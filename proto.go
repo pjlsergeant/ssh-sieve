@@ -22,7 +22,6 @@ const (
 	extSessionBind  = "session-bind@openssh.com"
 	extPing         = "ping@ssh-sieve" // is this socket ours, and answering?
 	maxMessage      = 256 * 1024       // same limit as OpenSSH
-	maxKeys         = 2048             // in one list; same limit as OpenSSH
 )
 
 var errMalformed = errors.New("malformed agent message")
@@ -180,7 +179,7 @@ func parseIdentities(msg []byte) ([]identity, error) {
 		return nil, fmt.Errorf("agent refused to list keys (message %d)", msg[0])
 	}
 	n, b, err := takeUint32(msg[1:])
-	if err != nil || n > maxKeys {
+	if err != nil {
 		return nil, errMalformed
 	}
 	var ids []identity
@@ -200,20 +199,13 @@ func parseIdentities(msg []byte) ([]identity, error) {
 	return ids, nil
 }
 
-// encodeIdentities leaves out keys that would not fit in one message, which
-// clients would reject whole. It returns how many it included.
-func encodeIdentities(ids []identity) ([]byte, int) {
-	b, n := []byte{msgListAnswer, 0, 0, 0, 0}, 0
+func encodeIdentities(ids []identity) []byte {
+	b := binary.BigEndian.AppendUint32([]byte{msgListAnswer}, uint32(len(ids)))
 	for _, id := range ids {
-		if n == maxKeys || len(b)+8+len(id.blob)+len(id.comment) > maxMessage {
-			break
-		}
 		b = appendString(b, id.blob)
 		b = appendString(b, []byte(id.comment))
-		n++
 	}
-	binary.BigEndian.PutUint32(b[1:], uint32(n))
-	return b, n
+	return b
 }
 
 func isExtension(msg []byte, name string) bool {

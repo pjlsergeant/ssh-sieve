@@ -40,7 +40,7 @@ function run(argv) {
 	return result || 'timed out';
 }`
 
-var errGone = errors.New("the client left, or the server stopped, before touch-id was answered")
+var errGone = errors.New("the client left before touch-id was answered")
 
 // touch asks the user to approve the use of a key. Only a nil error is a yes.
 // There is one prompt at a time, and it goes away when ctx ends.
@@ -78,12 +78,11 @@ func (s *server) touch(ctx context.Context, blob []byte, reason string) error {
 	return fmt.Errorf("touch-id prompt: %q (error: %v) %q", answer, err, stderr.String())
 }
 
-// untilGone returns a context that ends when the client disconnects or the
-// server stops. The caller must call stop before using the connection again.
-func (s *server) untilGone(c net.Conn, r *bufio.Reader) (ctx context.Context, stop func()) {
-	ctx, cancel := context.WithCancel(s.ctx)
+// untilGone returns a context that ends when the client disconnects. The caller
+// must call stop before using the connection again.
+func untilGone(c net.Conn, r *bufio.Reader) (ctx context.Context, stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	c.SetReadDeadline(time.Time{})
 	go func() {
 		defer close(done)
 		// Whatever the client sends meanwhile stays in r, for later.
@@ -99,6 +98,7 @@ func (s *server) untilGone(c net.Conn, r *bufio.Reader) (ctx context.Context, st
 	return ctx, func() {
 		c.SetReadDeadline(time.Now())
 		<-done
+		c.SetReadDeadline(time.Time{})
 		cancel()
 	}
 }

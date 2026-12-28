@@ -131,15 +131,6 @@ func (e *env) agent(name string, keys ...string) string {
 	return s
 }
 
-func await(t *testing.T, c chan bool) {
-	t.Helper()
-	select {
-	case <-c:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the agent was never asked")
-	}
-}
-
 func dials(sock string) bool {
 	c, err := net.Dial("unix", sock)
 	if err == nil {
@@ -293,8 +284,6 @@ func (e *env) raw(sock string, msg []byte) []byte {
 	return r
 }
 
-func listAnswer(ids []identity) []byte { b, _ := encodeIdentities(ids); return b }
-
 func signRequest(blob []byte) []byte {
 	b := appendString([]byte{msgSignRequest}, blob)
 	return append(appendString(b, []byte("data")), 0, 0, 0, 0)
@@ -399,7 +388,7 @@ func TestRefusalIsNotRetriedOnAnotherAgent(t *testing.T) {
 	var asked atomic.Int32
 	denies := e.fakeAgent("denies", func(m []byte) []byte {
 		if m[0] == msgListRequest {
-			return listAnswer([]identity{{e.blob("a"), "a"}})
+			return encodeIdentities([]identity{{e.blob("a"), "a"}})
 		}
 		asked.Add(1)
 		return []byte{msgFailure}
@@ -416,7 +405,7 @@ func TestSlowApprovalOutlastsTheTimeout(t *testing.T) {
 	e.key("a")
 	slow := e.fakeAgent("slow", func(m []byte) []byte {
 		if m[0] == msgListRequest {
-			return listAnswer([]identity{{e.blob("a"), "a"}})
+			return encodeIdentities([]identity{{e.blob("a"), "a"}})
 		}
 		time.Sleep(600 * time.Millisecond)
 		return appendString([]byte{msgSignResponse}, []byte("sig"))
@@ -521,32 +510,6 @@ func TestStopAndEnsureDoNotOverlap(t *testing.T) {
 	e.wantList(e.sock("h"), "a")
 }
 
-func TestIdleClientsDoNotBlockTheSocket(t *testing.T) {
-	e := newEnv(t)
-	e.key("a")
-	e.config("", e.agent("x", "a"))
-	e.mux("ensure", "--all")
-	for range maxClients + 20 {
-		c, err := net.Dial("unix", e.sock("+all"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
-	}
-	e.mux("ensure", "--all")
-	e.wantList(e.sock("+all"), "a")
-}
-
-func TestRecoversWhenTheSocketFileIsDeleted(t *testing.T) {
-	e := newEnv(t)
-	e.key("a")
-	e.config("", e.agent("x", "a"))
-	e.mux("ensure", "--all")
-	os.Remove(e.sock("+all"))
-	e.mux("ensure", "--all")
-	e.wantList(e.sock("+all"), "a")
-}
-
 func TestNoHostSocketCanGiveEveryKey(t *testing.T) {
 	e := newEnv(t)
 	e.key("a", "b")
@@ -566,25 +529,6 @@ func TestNoHostSocketCanGiveEveryKey(t *testing.T) {
 	e.wantSign(e.sock("all"), "b", false)
 }
 
-func TestFileDescriptorsAreNotExhaustedByIdleClients(t *testing.T) {
-	e := newEnv(t)
-	e.key("a")
-	e.config("", e.agent("x", "a"), e.agent("y"), e.agent("z"))
-	if out, err := e.cmd("", "sh", "-c", "ulimit -n 60; exec "+muxPath+" ensure --all").CombinedOutput(); err != nil {
-		t.Fatal(string(out))
-	}
-	for range 100 {
-		c, err := net.Dial("unix", e.sock("+all"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
-		c.SetDeadline(time.Now().Add(5 * time.Second))
-		exchange(c, []byte{msgListRequest})
-	}
-	e.mux("ensure", "--all")
-}
-
 func TestUnresponsiveServerIsReportedQuickly(t *testing.T) {
 	e := newEnv(t)
 	e.config("", "/nonexistent")
@@ -597,29 +541,6 @@ func TestUnresponsiveServerIsReportedQuickly(t *testing.T) {
 	out, err := e.try("ensure", "--all")
 	if err == nil || !strings.Contains(out, "not answering") || time.Since(start) > 3*time.Second {
 		t.Errorf("err %v after %v: %s", err, time.Since(start), out)
-	}
-}
-
-func TestKeyRemovedDuringApproval(t *testing.T) {
-	e := newEnv(t)
-	e.key("a", "b")
-	asked := make(chan bool, 1)
-	up := e.fakeAgent("slow", func(m []byte) []byte {
-		if m[0] == msgListRequest {
-			return listAnswer([]identity{{e.blob("a"), "a"}, {e.blob("b"), "b"}})
-		}
-		asked <- true
-		time.Sleep(500 * time.Millisecond)
-		return appendString([]byte{msgSignResponse}, []byte("sig"))
-	})
-	e.config("", up)
-	e.mux("ensure", "h", e.path("a.pub"), e.path("b.pub"))
-	reply := make(chan []byte, 1)
-	go func() { reply <- e.raw(e.sock("h"), signRequest(e.blob("b"))) }()
-	await(t, asked)
-	e.mux("ensure", "h", e.path("a.pub"))
-	if r := <-reply; r[0] != msgFailure {
-		t.Error("signature with a removed key was returned")
 	}
 }
 
@@ -645,46 +566,13 @@ func TestPartlyAcceptedBindsAreNotUsed(t *testing.T) {
 	}
 }
 
-func TestKeyRemovedWhileARequestWaits(t *testing.T) {
-	for _, req := range []string{"list", "sign"} {
-		t.Run(req, func(t *testing.T) {
-			e := newEnv(t)
-			e.key("a", "b")
-			listing := make(chan bool, 1)
-			var signed atomic.Bool
-			up := e.fakeAgent("slow", func(m []byte) []byte {
-				if m[0] == msgSignRequest {
-					signed.Store(true)
-					return appendString([]byte{msgSignResponse}, []byte("sig"))
-				}
-				listing <- true
-				time.Sleep(500 * time.Millisecond)
-				return listAnswer([]identity{{e.blob("a"), "a"}, {e.blob("b"), "b"}})
-			})
-			e.config("", up)
-			e.mux("ensure", "h", e.path("a.pub"), e.path("b.pub"))
-			msg := []byte{msgListRequest}
-			if req == "sign" {
-				msg = signRequest(e.blob("b"))
-			}
-			reply := make(chan []byte, 1)
-			go func() { reply <- e.raw(e.sock("h"), msg) }()
-			await(t, listing)
-			e.mux("ensure", "h", e.path("a.pub"))
-			if r := <-reply; bytes.Contains(r, e.blob("b")) || signed.Load() {
-				t.Error("removed key was still used")
-			}
-		})
-	}
-}
-
 func TestEveryRequestCarriesTheBinds(t *testing.T) {
 	e := newEnv(t)
 	e.key("a")
 	var binds atomic.Int32
 	up := e.fakeAgent("count", func(m []byte) []byte {
 		if m[0] == msgListRequest {
-			return listAnswer([]identity{{e.blob("a"), "a"}})
+			return encodeIdentities([]identity{{e.blob("a"), "a"}})
 		}
 		binds.Add(1)
 		return []byte{msgSuccess}
@@ -696,50 +584,6 @@ func TestEveryRequestCarriesTheBinds(t *testing.T) {
 		if ids := ses.list(); len(ids) != 1 || binds.Load() != want {
 			t.Errorf("%d keys after %d binds, want %d", len(ids), binds.Load(), want)
 		}
-	}
-}
-
-func TestStalledMessageIsDropped(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	os.MkdirAll(dir+"/.config/ssh-sieve", 0o700)
-	os.WriteFile(dir+"/.config/ssh-sieve/config", []byte("upstream x /nonexistent\n"), 0o600)
-	old := bodyTimeout
-	bodyTimeout = 100 * time.Millisecond
-	defer func() { bodyTimeout = old }()
-	done := make(chan error, 1)
-	go func() { done <- (&server{dir: dir, log: log.New(io.Discard, "", 0)}).handle(b) }()
-	time.Sleep(300 * time.Millisecond) // idle is fine
-	select {
-	case err := <-done:
-		t.Fatal("idle client dropped:", err)
-	default:
-	}
-	a.Write([]byte{0, 0}) // half a header
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Error("client stalled in the header was kept")
-	}
-}
-
-func TestOversizedListIsCutToFit(t *testing.T) {
-	var ids []identity
-	for i := range 40 {
-		ids = append(ids, identity{bytes.Repeat([]byte{byte(i)}, 10_000), "c"})
-	}
-	b, n := encodeIdentities(ids)
-	got, err := parseIdentities(b)
-	if err != nil || len(b) > maxMessage || n != len(got) || n < 20 {
-		t.Errorf("%d bytes, %d keys, err %v", len(b), n, err)
-	}
-}
-
-func TestLongListIsCutToOpenSSHsLimit(t *testing.T) {
-	if _, n := encodeIdentities(make([]identity, 3000)); n != 2048 {
-		t.Errorf("%d keys", n)
 	}
 }
 
@@ -769,19 +613,6 @@ func TestSlowAgentDoesNotDelayBinds(t *testing.T) {
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("bind took %v", d)
 	}
-}
-
-func TestStopKillsAFrozenServer(t *testing.T) {
-	e := newEnv(t)
-	e.key("a")
-	e.config("", e.agent("x", "a"))
-	e.mux("ensure", "--all")
-	pid, _ := os.ReadFile(e.path(".ssh-sieve/+all.lock"))
-	exec.Command("kill", "-STOP", string(pid)).Run()
-	e.wait("the server to stop answering", func() bool { return !alive(e.sock("+all")) })
-	e.mux("stop", "--all")
-	e.mux("ensure", "--all")
-	e.wantList(e.sock("+all"), "a")
 }
 
 func TestServerThatStartsTooSlowlyIsKilled(t *testing.T) {
@@ -975,54 +806,23 @@ func (e *env) otherBuild() string {
 
 func TestEnsureReplacesOtherVersions(t *testing.T) {
 	e := newEnv(t)
-	e.key("a", "b")
-	asked, answer := make(chan bool, 1), make(chan bool)
-	slow := e.fakeAgent("slow", func(m []byte) []byte {
-		if m[0] == msgListRequest {
-			return listAnswer([]identity{{e.blob("b"), "b"}})
-		}
-		asked <- true
-		<-answer
-		return appendString([]byte{msgSignResponse}, []byte("sig"))
-	})
-	e.config("", e.agent("x", "a"), slow)
+	e.key("a")
+	e.config("", e.agent("x", "a"))
 	other := e.otherBuild()
-	ensure := func(exe string, keys ...string) string {
-		t.Helper()
-		args := []string{"ensure", "h"}
-		for _, k := range keys {
-			args = append(args, e.path(k+".pub"))
-		}
-		out, err := e.cmd("", exe, args...).CombinedOutput()
-		if err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
-		return string(out)
-	}
 	pid := func() string { b, _ := os.ReadFile(e.path(".ssh-sieve/h.lock")); return string(b) }
-	ensure(muxPath, "a", "b")
+	e.mux("ensure", "h", e.path("a.pub"))
 	first := pid()
-	ensure(muxPath, "a", "b")
+	e.mux("ensure", "h", e.path("a.pub"))
 	if pid() != first {
 		t.Fatal("restarted without an upgrade")
-	}
-
-	reply := make(chan []byte, 1)
-	go func() { reply <- e.raw(e.sock("h"), signRequest(e.blob("b"))) }()
-	await(t, asked)
-	if out := ensure(other, "b"); pid() != first || !strings.Contains(out, "old version") {
-		t.Fatalf("a waiting request was cut off: %s", out)
-	}
-	e.wantList(e.sock("h"), "b") // the new list applies all the same
-	answer <- true
-	if r := <-reply; r[0] != msgSignResponse {
-		t.Error("the waiting request failed")
 	}
 	if out, _ := e.cmd("", other, "status").CombinedOutput(); !strings.Contains(string(out), "h (running another version)") {
 		t.Errorf("status: %s", out)
 	}
-	e.wait("the old version to be replaced", func() bool { ensure(other, "a", "b"); return pid() != first })
-	e.wantList(e.sock("h"), "a b")
+	if out, err := e.cmd("", other, "ensure", "h", e.path("a.pub")).CombinedOutput(); err != nil || pid() == first {
+		t.Errorf("not replaced: %v %s", err, out)
+	}
+	e.wantList(e.sock("h"), "a")
 	if out, _ := e.cmd("", other, "status").CombinedOutput(); !strings.Contains(string(out), "h (running)") {
 		t.Errorf("status: %s", out)
 	}
@@ -1087,27 +887,6 @@ func TestDeletedRuntimeFiles(t *testing.T) {
 	if out, _ := e.try("status"); !strings.Contains(out, "h (running): refusing everything") {
 		t.Errorf("status: %s", out)
 	}
-
-	e.mux("ensure", "--all")
-	c, err := net.Dial("unix", e.sock("+all")) // an open session
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	if r, err := exchange(c, signRequest(e.blob("a"))); err != nil || r[0] != msgSignResponse {
-		t.Fatal(r, err)
-	}
-	os.Remove(e.path(".ssh-sieve/+all.lock"))
-	e.mux("stop", "--every")
-	if dials(e.sock("+all")) {
-		t.Error("still reachable")
-	}
-	e.mux("ensure", "--all") // a new server, which the old one must not disturb
-	e.wait("the old server to drop the open session", func() bool {
-		_, err := exchange(c, signRequest(e.blob("a")))
-		return err != nil
-	})
-	e.wantSign(e.sock("+all"), "a", true)
 }
 
 func TestCertificates(t *testing.T) {
@@ -1139,7 +918,7 @@ func TestUnknownKeyType(t *testing.T) {
 	e.config("", e.agent("x", "other"), e.fakeAgent("pq", func(m []byte) []byte {
 		switch m[0] {
 		case msgListRequest:
-			return listAnswer([]identity{{blob, "pq"}})
+			return encodeIdentities([]identity{{blob, "pq"}})
 		case msgSignRequest:
 			return appendString([]byte{msgSignResponse}, make([]byte, 2500))
 		}
@@ -1242,7 +1021,7 @@ func TestUndeliveredBindIsNeverDropped(t *testing.T) {
 	up := e.fakeAgent("nobind", func(m []byte) []byte {
 		switch m[0] {
 		case msgListRequest:
-			return listAnswer([]identity{{e.blob("a"), "a"}})
+			return encodeIdentities([]identity{{e.blob("a"), "a"}})
 		case msgExtension:
 			return nil // hangs
 		}
@@ -1420,7 +1199,7 @@ func TestTouchIDOnlySignsAfterAYes(t *testing.T) {
 			var signed atomic.Int32
 			e.config("touch-id "+e.path("a.pub"), e.fakeAgent("x", func(m []byte) []byte {
 				if m[0] == msgListRequest {
-					return listAnswer([]identity{{e.blob("a"), "a"}})
+					return encodeIdentities([]identity{{e.blob("a"), "a"}})
 				}
 				signed.Add(1)
 				return appendString([]byte{msgSignResponse}, []byte("sig"))
@@ -1439,35 +1218,23 @@ func TestTouchIDOnlySignsAfterAYes(t *testing.T) {
 }
 
 func TestTouchIDPromptIsWithdrawn(t *testing.T) {
-	for _, how := range []string{"client leaves", "server stops"} {
-		t.Run(how, func(t *testing.T) {
-			e := newEnv(t)
-			e.key("a")
-			e.fakeTouch("exec sleep 30")
-			e.config("touch-id "+e.path("a.pub"), e.agent("x", "a"))
-			e.mux("ensure", "h", e.path("a.pub"))
-			c, err := net.Dial("unix", e.sock("h"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer c.Close()
-			writeMessage(c, signRequest(e.blob("a")))
-			c.Write([]byte{0}) // the start of a next request must not hide that it left
-			e.wait("the prompt", func() bool { return e.asked()[0] != "" })
-			b, _ := os.ReadFile(e.path("pid"))
-			pid := strings.TrimSpace(string(b))
-			if how == "client leaves" {
-				c.Close()
-			} else {
-				e.mux("stop", "h")
-			}
-			e.wait("the prompt to go", func() bool { return exec.Command("kill", "-0", pid).Run() != nil })
-			if how == "client leaves" { // which is not a no
-				e.fakeTouch("echo approved")
-				e.wantSign(e.sock("h"), "a", true)
-			}
-		})
+	e := newEnv(t)
+	e.key("a")
+	e.fakeTouch("exec sleep 30")
+	e.config("touch-id "+e.path("a.pub"), e.agent("x", "a"))
+	e.mux("ensure", "h", e.path("a.pub"))
+	c, err := net.Dial("unix", e.sock("h"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	writeMessage(c, signRequest(e.blob("a")))
+	c.Write([]byte{0}) // the start of a next request must not hide that it left
+	e.wait("the prompt", func() bool { return e.asked()[0] != "" })
+	b, _ := os.ReadFile(e.path("pid"))
+	c.Close()
+	e.wait("the prompt to go", func() bool { return exec.Command("kill", "-0", strings.TrimSpace(string(b))).Run() != nil })
+	e.fakeTouch("echo approved") // leaving was not a no
+	e.wantSign(e.sock("h"), "a", true)
 }
 
 // A request sent while the prompt is up must not be lost.

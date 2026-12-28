@@ -158,9 +158,8 @@ end its access for good, close the session and remove its rules.
 ### Upgrading
 
 Replace the program. The next `ensure` restarts a socket that runs another
-version, unless a request on it is waiting for approval; then a later one does.
-A socket that nothing runs `ensure` for stays on the old version: `status` shows
-it, and `ssh-sieve stop --every` stops it.
+version. A socket that nothing runs `ensure` for stays on the old version:
+`status` shows it, and `ssh-sieve stop --every` stops it.
 
 ## Configuration
 
